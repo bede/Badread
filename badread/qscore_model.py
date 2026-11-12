@@ -15,13 +15,15 @@ details. You should have received a copy of the GNU General Public License along
 If not, see <http://www.gnu.org/licenses/>.
 """
 
+import bisect
 import collections
 import edlib
+import fractions
+import itertools
 import os
 import pathlib
 import random
 import re
-import statistics
 import sys
 from .alignment import load_alignments, align_sequences
 from .misc import load_fasta, load_fastq, reverse_complement, float_to_str, get_open_func, \
@@ -37,42 +39,34 @@ def get_qscores(seq, frag, qscore_model):
     cigar = edlib.align(seq, frag, task='path')['cigar']
     actual_identity = identity_from_edlib_cigar(cigar)
 
-    aligned_seq, aligned_frag, full_cigar = align_sequences_from_edlib_cigar(seq, frag, cigar)
+    full_cigar = expand_edlib_cigar(cigar)
     unaligned_len = len(seq)
     margins = (qscore_model.kmer_size - 1) // 2
 
-    qscores, error_probs = [], []
+    # Alignment position of each read base
+    seq_pos_to_alignment_pos = [j for j, c in enumerate(full_cigar) if c != 'D']
 
-    seq_pos_to_alignment_pos = {}
-    i, j = 0, 0
-    for c in full_cigar:
-        if c != 'D':
-            seq_pos_to_alignment_pos[i] = j
-            i += 1
-        j += 1
-
+    get_qscore = qscore_model.get_qscore
+    qscores = []
     for i in range(unaligned_len):
-        start = i - margins
-        end = i + margins
-        while start < 0 or end >= unaligned_len:  # pull back to a smaller k-mer near the seq ends
-            start += 1
-            end -= 1
-        start = seq_pos_to_alignment_pos[start]
-        end = seq_pos_to_alignment_pos[end]
-        partial_cigar = full_cigar[start:end + 1]
-        assert not partial_cigar.startswith('D')
-        assert not partial_cigar.endswith('D')
-        k_size = len(partial_cigar.replace('D', ''))
-        assert k_size <= qscore_model.kmer_size
-        assert k_size % 2 == 1  # should be an odd length k-mer
-        q = qscore_model.get_qscore(partial_cigar)
+        # Smaller k-mer near seq ends
+        half = min(margins, i, unaligned_len - 1 - i)
+        start = seq_pos_to_alignment_pos[i - half]
+        end = seq_pos_to_alignment_pos[i + half]
+        qscores.append(get_qscore(full_cigar[start:end + 1]))
+    qscores = ''.join(qscores)
 
-        qscores.append(q)
-        error_probs.append(qscore_char_to_error_prob(q))
+    # Exactly equals 1.0 - statistics.mean(error_probs), but much faster
+    total = sum(fractions.Fraction(qscore_char_to_error_prob(q)) * n
+                for q, n in collections.Counter(qscores).items())
+    identity_by_qscores = 1.0 - float(total / unaligned_len)
 
-    identity_by_qscores = 1.0 - statistics.mean(error_probs)
+    return qscores, actual_identity, identity_by_qscores
 
-    return ''.join(qscores), actual_identity, identity_by_qscores
+
+def expand_edlib_cigar(cigar):
+    """'3=1I2=' -> '===I=='"""
+    return ''.join(c[-1] * int(c[:-1]) for c in re.findall(r'\d+[IDX=]', cigar))
 
 
 def make_qscore_model(args, output=sys.stderr, dot_interval=1000):
@@ -206,6 +200,14 @@ class QScoreModel(object):
         assert 'X' in self.scores
         assert 'I' in self.scores
 
+        # Precomputed cum_weights, plus a cache of cigar -> (trimmed) table
+        self.tables = {}
+        for cigar, scores in self.scores.items():
+            cum_weights = list(itertools.accumulate(self.probabilities[cigar]))
+            chars = [qscore_val_to_char(q) for q in scores]
+            self.tables[cigar] = (chars, cum_weights, cum_weights[-1] + 0.0, len(chars) - 1)
+        self.resolved_tables = {}
+
     def set_up_random_model(self, output):
         print('\nUsing a random qscore model', file=output)
         self.type = 'random'
@@ -275,16 +277,27 @@ class QScoreModel(object):
         If the cigar is in the model, then we use it to choose a qscore. If not, then we trim the
         cigar down by 2 (1 off each end) and try again with the simpler cigar.
         """
+        table = self.resolved_tables.get(cigar)
+        if table is None:
+            table = self.resolve_table(cigar)
+        chars, cum_weights, total, hi = table
+        # Equivalent to random.choices(chars, cum_weights=cum_weights)[0]
+        return chars[bisect.bisect(cum_weights, random.random() * total, 0, hi)]
+
+    def resolve_table(self, cigar):
+        original_cigar = cigar
+        assert not cigar.startswith('D')
+        assert not cigar.endswith('D')
+        assert len(cigar.replace('D', '')) <= self.kmer_size
         while True:
             assert len(cigar.replace('D', '')) % 2 == 1
-            if cigar in self.scores:
-                scores = self.scores[cigar]
-                probs = self.probabilities[cigar]
-                qscore = random.choices(scores, weights=probs)[0]
+            if cigar in self.tables:
+                table = self.tables[cigar]
                 break
             else:
                 cigar = cigar[1:-1].strip('D')
-        return qscore_val_to_char(qscore)
+        self.resolved_tables[original_cigar] = table
+        return table
 
 
 def align_sequences_from_edlib_cigar(seq, frag, cigar, gap_char='-'):

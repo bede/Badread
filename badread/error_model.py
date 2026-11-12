@@ -15,7 +15,9 @@ details. You should have received a copy of the GNU General Public License along
 If not, see <http://www.gnu.org/licenses/>.
 """
 
+import bisect
 import collections
+import collections.abc
 import edlib
 import itertools
 import os
@@ -126,11 +128,24 @@ class ErrorModel(object):
                 alternatives = [x.split(',') for x in line.strip().split(';') if x]
                 assert alternatives[0][0] == kmer
 
-                self.alternatives[kmer] = [align_kmers(kmer, x[0]) for x in alternatives]
+                # Aligned lazily (slow)
+                self.alternatives[kmer] = LazyAlignedKmers(kmer, [x[0] for x in alternatives])
                 self.probabilities[kmer] = [float(x[1]) for x in alternatives]
                 count += 1
         print(f'\r  done: loaded error distributions for {count} {self.kmer_size}-mers',
               file=output)
+
+        # Precomputed cum_weights; any leftover probability goes to random change (None)
+        self.tables = {}
+        for kmer, probs in self.probabilities.items():
+            probs = list(probs)
+            indices = list(range(len(probs)))
+            random_change_prob = 1.0 - sum(probs)
+            if random_change_prob > 0.0:
+                indices.append(None)
+                probs.append(random_change_prob)
+            cum_weights = list(itertools.accumulate(probs))
+            self.tables[kmer] = (indices, cum_weights, cum_weights[-1] + 0.0, len(indices) - 1)
 
     def add_errors_to_kmer(self, kmer):
         """
@@ -140,24 +155,42 @@ class ErrorModel(object):
         if self.type == 'random':
             return add_one_random_change(kmer)
 
-        if kmer not in self.alternatives:
+        table = self.tables.get(kmer)
+        if table is None:
             return add_one_random_change(kmer)
 
+        # Equivalent to random.choices(indices, cum_weights=cum_weights)[0]
+        indices, cum_weights, total, hi = table
+        i = indices[bisect.bisect(cum_weights, random.random() * total, 0, hi)]
+        if i is None:
+            return add_one_random_change(kmer)
         alts = self.alternatives[kmer]
-        probs = self.probabilities[kmer]
+        aligned = alts.aligned[i]
+        if aligned is None:
+            aligned = alts[i]
+        return aligned
 
-        # The model probabilities for alternate k-mers should total to 1 or a bit less than 1.
-        # If less, then the remaining probability is given to random change.
-        random_change_prob = 1.0 - sum(probs)
-        if random_change_prob > 0.0:
-            alts.append(None)
-            probs.append(random_change_prob)
 
-        alt = random.choices(alts, weights=probs)[0]
-        if alt is None:
-            return add_one_random_change(kmer)
-        else:
-            return alt
+class LazyAlignedKmers(collections.abc.Sequence):
+    """Alternatives for a k-mer, aligned on first access."""
+    def __init__(self, kmer, alts):
+        self.kmer = kmer
+        self.alts = alts
+        self.aligned = [None] * len(alts)
+
+    def __len__(self):
+        return len(self.alts)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        aligned = self.aligned[i]
+        if aligned is None:
+            aligned = self.aligned[i] = align_kmers(self.kmer, self.alts[i])
+        return aligned
+
+    def __eq__(self, other):
+        return list(self) == list(other)
 
 
 def add_one_random_change(kmer):

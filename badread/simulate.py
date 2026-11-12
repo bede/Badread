@@ -291,7 +291,7 @@ def sequence_fragment(fragment, target_identity, error_model, qscore_model):
         if estimated_identity <= target_identity:
             break
 
-        i = random.randint(0, max_kmer_index)
+        i = random.randrange(max_kmer_index + 1)  # == randint(0, max_kmer_index)
         kmer = fragment[i:i+k_size]
         new_kmer = error_model.add_errors_to_kmer(kmer)
 
